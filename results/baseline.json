@@ -1,0 +1,15 @@
+{
+  "config": {
+    "orders": 100,
+    "seed": 42,
+    "drop_response_rate": 0.3,
+    "fail_rate": 0.05,
+    "client_timeout_ms": 1000
+  },
+  "customer_taps": 148,
+  "pending_screens_shown": 48,
+  "orders_charged": 100,
+  "orders_charged_more_than_once": 34,
+  "extra_charges": 41,
+  "double_charge_rate_percent": 34
+}

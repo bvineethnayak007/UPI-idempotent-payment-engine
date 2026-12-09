@@ -1,0 +1,19 @@
+{
+  "name": "upi-stall-checkout",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "UPI checkout for market stalls that never charges twice (learning project)",
+  "scripts": {
+    "db:init": "node scripts/initDb.js",
+    "psp": "node src/mockPsp.js",
+    "naive": "node src/naiveServer.js",
+    "baseline": "node scripts/baseline.js",
+    "safe": "node src/safeServer.js",
+    "verify": "node scripts/verify.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.12.0"
+  }
+}

@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UPI Stall Checkout — Idempotent Payment Demo</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; }
+    body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.6rem; margin-bottom: 0.25rem; }
+    .subtitle { color: #94a3b8; margin-bottom: 1.5rem; font-size: 0.95rem; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; }
+    @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 1.25rem; }
+    .card h2 { font-size: 1.05rem; margin-top: 0; color: #e2e8f0; }
+    button { background: #2563eb; color: white; border: none; padding: 0.6rem 0.95rem; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 0.88rem; }
+    button:hover { background: #1d4ed8; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: #334155; }
+    button.warn { background: #d97706; }
+    button.danger { background: #dc2626; }
+    .row { display: flex; gap: 0.55rem; flex-wrap: wrap; margin: 0.85rem 0; }
+    input { background: #0f172a; border: 1px solid #475569; color: white; padding: 0.55rem; border-radius: 8px; width: 110px; }
+    pre { background: #0f172a; padding: 0.85rem; border-radius: 8px; overflow-x: auto; font-size: 0.8rem; border: 1px solid #334155; }
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; margin-top: 0.75rem; }
+    .metric { background: #0f172a; padding: 0.75rem; border-radius: 8px; text-align: center; border: 1px solid #334155; }
+    .metric .val { font-size: 1.35rem; font-weight: 800; color: #38bdf8; }
+    .metric .lbl { font-size: 0.74rem; color: #94a3b8; margin-top: 0.2rem; }
+    .alert-box { margin-top: 0.75rem; padding: 0.75rem; border-radius: 8px; font-size: 0.85rem; border: 1px solid #334155; background: #0f172a; }
+    .soundbox { border-left: 4px solid #22c55e; }
+    .receipt { border-left: 4px solid #38bdf8; }
+    .refund-box { border-left: 4px solid #f87171; }
+  </style>
+</head>
+<body>
+  <h1>UPI Market Stall Checkout</h1>
+  <div class="subtitle">Idempotent Payment Engine (Postgres Row Locks + Partial Unique Index + PSP Reconciliation + Safe Refunds)</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1. Stall POS Terminal</h2>
+      <div class="row">
+        <input id="amountInput" type="number" value="150" min="1" />
+        <button onclick="createOrder()">New Order (₹)</button>
+      </div>
+      <div id="orderInfo" style="font-size: 0.88rem; color: #cbd5e1; margin-bottom: 0.75rem;">
+        No active order yet. Click <b>New Order</b>.
+      </div>
+      <div class="row">
+        <button id="payBtn" onclick="payOrder()" disabled>Tap to Pay (1x)</button>
+        <button id="spamBtn" class="warn" onclick="doubleTap()" disabled>Double-Tap (3x)</button>
+        <button id="refundBtn" class="danger" onclick="refundPayment()" disabled>Refund Money</button>
+      </div>
+      <div id="tapLog" style="font-size: 0.83rem; color: #94a3b8; margin-top: 0.5rem;"></div>
+    </div>
+
+    <div class="card">
+      <h2>2. Live Notifications & Benchmark</h2>
+      <div class="metrics">
+        <div class="metric"><div class="val" style="color:#f87171;">34%</div><div class="lbl">Naive Double-Charge</div></div>
+        <div class="metric"><div class="val" style="color:#4ade80;">0%</div><div class="lbl">Safe Double-Charge</div></div>
+        <div class="metric"><div class="val" id="pspTotal">0</div><div class="lbl">PSP Orders Charged</div></div>
+      </div>
+
+      <div id="soundboxAlert" class="alert-box soundbox" style="display:none;"></div>
+      <div id="customerReceipt" class="alert-box receipt" style="display:none;"></div>
+      <div id="refundAlert" class="alert-box refund-box" style="display:none;"></div>
+
+      <div class="row" style="margin-top:0.85rem;">
+        <button class="secondary" onclick="refreshState()">Refresh DB & PSP State</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top: 1.25rem;">
+    <h2>3. Live PostgreSQL Audit Trail (Order, Payments & Refunds)</h2>
+    <pre id="dbView">Create an order to inspect database rows...</pre>
+  </div>
+
+  <script>
+    let currentOrderId = null;
+    let currentRupees = 150;
+    let lastSuccessPaymentId = null;
+    let announcedPaymentId = null;
+
+    function speakSoundbox(text) {
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = 'en-IN';
+        window.speechSynthesis.speak(utter);
+      }
+    }
+
+    async function createOrder() {
+      currentRupees = Number(document.getElementById('amountInput').value) || 150;
+      lastSuccessPaymentId = null;
+      announcedPaymentId = null;
+      document.getElementById('soundboxAlert').style.display = 'none';
+      document.getElementById('customerReceipt').style.display = 'none';
+      document.getElementById('refundAlert').style.display = 'none';
+
+      const res = await fetch('/orders', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ amount_paise: currentRupees * 100 })
+      });
+      const order = await res.json();
+      currentOrderId = order.order_id;
+      document.getElementById('orderInfo').innerHTML =
+        `Order ID: <code>${order.order_id}</code><br>Amount: <b>₹${currentRupees}</b> (${order.amount_paise} paise)`;
+      document.getElementById('payBtn').disabled = false;
+      document.getElementById('spamBtn').disabled = false;
+      document.getElementById('refundBtn').disabled = true;
+      document.getElementById('tapLog').textContent = 'Ready for customer UPI tap.';
+      refreshState();
+    }
+
+    async function singleTap(label) {
+      const start = Date.now();
+      try {
+        const res = await fetch(`/orders/${currentOrderId}/pay`, { method: 'POST' });
+        const data = await res.json();
+      const ms = Date.now() - start;
+      if (data.status === 'SUCCESS' && data.payment_id) {
+        lastSuccessPaymentId = data.payment_id;
+        document.getElementById('refundBtn').disabled = false;
+        if (announcedPaymentId !== data.payment_id) {
+          announcedPaymentId = data.payment_id;
+          const msg = `Received ₹${currentRupees} on UPI`;
+          speakSoundbox(msg);
+          const sb = document.getElementById('soundboxAlert');
+          sb.style.display = 'block';
+          sb.innerHTML = `<b>🔊 Shop Owner Soundbox:</b> "${msg}"`;
+
+          const rc = document.getElementById('customerReceipt');
+          rc.style.display = 'block';
+          rc.innerHTML = `<b>📱 Customer SMS Receipt:</b> Paid ₹${currentRupees} to Market Stall. UTR/Ref: <code>${data.payment_id}</code>`;
+        }
+      }
+        return `${label} -> HTTP ${res.status} (${data.status || data.error}) in ${ms}ms [id: ${data.payment_id?.slice(0,8) || 'none'}...]`;
+      } catch (err) {
+        return `${label} -> Network/Server error: ${err.message}`;
+      }
+    }
+
+    async function payOrder() {
+      document.getElementById('tapLog').textContent = 'Sending payment request...';
+      const line = await singleTap('Tap 1');
+      document.getElementById('tapLog').textContent = line;
+      refreshState();
+    }
+
+    async function doubleTap() {
+      document.getElementById('tapLog').textContent = 'Firing 3 simultaneous payment taps...';
+      const results = await Promise.all([singleTap('Tap 1'), singleTap('Tap 2'), singleTap('Tap 3')]);
+      document.getElementById('tapLog').innerHTML = results.join('<br>');
+      refreshState();
+    }
+
+    async function refundPayment() {
+      if (!lastSuccessPaymentId) return;
+      const res = await fetch(`/payments/${lastSuccessPaymentId}/refund`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: 'Customer requested refund at stall' })
+      });
+      const data = await res.json();
+      const rf = document.getElementById('refundAlert');
+      rf.style.display = 'block';
+      rf.innerHTML = `<b>↩️ Customer & Merchant Refund Alert:</b> Refunded ₹${currentRupees} (${data.deduplicated ? 'Idempotent Replay' : 'Issued'}). Refund ID: <code>${data.refund_id}</code>`;
+      refreshState();
+    }
+
+    async function refreshState() {
+      try {
+        const ledgerRes = await fetch('/api/ledger');
+        const ledger = await ledgerRes.json();
+        document.getElementById('pspTotal').textContent = ledger.orders_charged ?? ledger.total_charges ?? 0;
+      } catch {}
+      if (!currentOrderId) return;
+      const orderRes = await fetch(`/orders/${currentOrderId}`);
+      const orderData = await orderRes.json();
+      document.getElementById('dbView').textContent = JSON.stringify(orderData, null, 2);
+    }
+
+    refreshState();
+  </script>
+</body>
+</html>
