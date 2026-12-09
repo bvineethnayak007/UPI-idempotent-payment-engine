@@ -3,7 +3,8 @@ cat << 'EOF' > README.md
 
 A fault-tolerant UPI checkout engine engineered to eliminate duplicate charges caused by slow cellular networks, client timeouts, and impatient double-taps at market stalls—complete with live merchant Soundbox alerts, customer UTR receipts, and append-only idempotent refunds.
 
-![UPI Market Stall Checkout Demo](docs/demo.png)
+<img width="1024" height="785" alt="image" src="https://github.com/user-attachments/assets/669e8240-8bd9-41aa-82bb-e2079dba93eb" />
+
 
 **Stack:** Node.js, Express, PostgreSQL 16 (Docker), HTML5 / Vanilla JS, Web Speech API
 
