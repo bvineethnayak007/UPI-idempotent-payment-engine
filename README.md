@@ -1,4 +1,4 @@
-# UPI Market Stall Checkout — Idempotent Payment Engine
+# UPI Idempotent Payment Engine
 
 A fault-tolerant UPI checkout system engineered to eliminate duplicate charges caused by slow mobile networks, client timeouts, and impatient double-taps at market stalls.
 
