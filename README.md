@@ -1,120 +1,129 @@
-cat << 'EOF' > README.md
-# UPI Idempotent Payment Engine & Fault-Tolerant Stall Checkout
+# UPI Idempotent Payment Engine: Fault-Tolerant Stall Checkout
 
-A fault-tolerant UPI checkout engine engineered to eliminate duplicate charges caused by slow cellular networks, client timeouts, and impatient double-taps at market stalls—complete with live merchant Soundbox alerts, customer UTR receipts, and append-only idempotent refunds.
+A checkout backend for market stalls that never charges a customer twice, even when the network drops, the processor answers late, or the customer taps "Pay" again. Includes a live POS dashboard with a Soundbox-style voice alert, customer UTR receipt and idempotent refunds.
 
-<img width="1024" height="785" alt="image" src="https://github.com/user-attachments/assets/669e8240-8bd9-41aa-82bb-e2079dba93eb" />
+<img width="1024" height="785" alt="Live POS dashboard" src="https://github.com/user-attachments/assets/669e8240-8bd9-41aa-82bb-e2079dba93eb" />
 
-
-**Stack:** Node.js, Express, PostgreSQL 16 (Docker), HTML5 / Vanilla JS, Web Speech API
+**Stack:** Node.js, Express, PostgreSQL 16 (Docker), HTML5 and vanilla JS, Web Speech API
 
 ---
 
-## What it does
+## The problem
 
-Mobile network drops and slow payment processor responses frequently cause a checkout client to time out while the payment actually succeeds in the background. When an impatient customer or merchant taps "Pay" again, naive servers generate a fresh `payment_id` and charge the customer twice. This project solves the problem in three layers:
+On a weak mobile network the stall app can time out while the payment actually succeeds at the processor. The app cannot tell "failed" from "succeeded but the reply was lost". A naive server then creates a new `payment_id` on the next tap and charges the customer again.
 
-1. **Concurrency & idempotency control.** Row-level PostgreSQL locking (`SELECT ... FOR UPDATE`) combined with a partial unique index ensures that concurrent or retried taps on an order reuse the exact same `payment_id`.
-2. **Processor reconciliation.** Before retrying any timed-out (`UNKNOWN`) payment attempt, the server queries the payment processor's ground-truth ledger (`GET /pay/:paymentId`) to confirm whether the original charge already settled.
-3. **Merchant notifications & safe refunds.** Confirmed payments trigger a single merchant UPI Soundbox voice announcement and customer UTR receipt, while an append-only `refunds` ledger prevents duplicate refund disbursements.
+In this project's simulation, with 30% of replies arriving after the client timeout, the naive checkout double-charged **34 of 100 orders**. The safe checkout double-charged **0 of 100**.
 
-A live browser POS dashboard displays concurrent double-tap behavior, real-time notifications, and the underlying PostgreSQL audit trail.
+## How the fix works
+
+1. **Serialize taps per order.** Each pay request runs in a transaction that starts with `SELECT ... FOR UPDATE` on the order row, so simultaneous taps on one order are processed one at a time.
+2. **One active payment per order, enforced by the database.** The partial unique index `uniq_active_payment_per_order` allows at most one payment row in `INITIATED`, `UNKNOWN` or `SUCCESS` per order. Even a bug in application code cannot create a second active payment. A new `payment_id` is only created after an attempt has explicitly `FAILED`.
+3. **Reuse the same `payment_id`.** A retry sends the same ID, and the processor returns the existing payment instead of charging again.
+4. **Ask before retrying.** For a payment in `UNKNOWN` state, the server first calls `GET /pay/:paymentId` on the processor. If it already settled, the server records the result and does not send another charge.
+5. **Append-only refunds.** `POST /payments/:paymentId/refund` inserts into a `refunds` table with `UNIQUE(payment_id)`, so a double-click on Refund cannot pay out twice.
+
+### Decision order for every `POST /orders/:id/pay`
+
+| Step | Check | Result |
+| :--- | :--- | :--- |
+| 1 | Lock the order row (`FOR UPDATE`) | Concurrent taps wait their turn |
+| 2 | Order already `PAID` or `REFUNDED` | Return the existing `payment_id` with `deduplicated: true`; the processor is not called |
+| 3 | An `INITIATED` or `UNKNOWN` payment exists | Check `GET /pay/:paymentId`; resend `POST /pay` with the same `payment_id` only if the processor has no result |
+| 4 | Previous attempt `FAILED` (for example a bank decline) | Create a new `payment_id` and a new attempt |
+
+### What happens in each failure case
+
+| Failure | Behaviour |
+| :--- | :--- |
+| Reply lost after the processor charged | Order stays `UNKNOWN`; next tap reconciles with the processor and finds `SUCCESS`; no second charge |
+| Request never reached the processor | Lookup returns not found; same `payment_id` is sent; one charge |
+| Customer taps three times at once | Row lock serializes them; one `payment_id` is used |
+| Bank declines | `FAILED` is final for that attempt; a new `payment_id` may be created |
+| Refund clicked twice | Second insert hits `UNIQUE(payment_id)`; only one refund row exists |
 
 ---
 
 ## System architecture
 
 ```text
-[Customer / Stall POS UI] --(POST /orders/:id/pay)--> [Safe Checkout Server (:3000)]
+[Customer / Stall POS UI] --(POST /orders/:id/pay)--> [Checkout Server :3000]
    (3x concurrent taps)                                        |
                                               +----------------+----------------+
                                               v                                 v
-                                   [PostgreSQL 16 (:5432)]            [Mock UPI PSP (:4000)]
-                                   SELECT ... FOR UPDATE              30% slow-drop simulation
-                                   Partial unique index               Idempotent per payment_id
-                                   Append-only refunds table          GET /pay/:id reconciliation
-
+                                   [PostgreSQL 16 :5432]              [Mock UPI processor :4000]
+                                   SELECT ... FOR UPDATE              30% slow replies, 5% declines
+                                   partial unique index               idempotent per payment_id
+                                   append-only refunds                GET /pay/:id, /ledger/summary
                                               |                                 |
                                               +----------------+----------------+
                                                                v
-                                        [Live POS Dashboard & Audit Trail]
-                                      Soundbox TTS + Customer UTR + Refunds
+                                        [Live POS dashboard and audit trail]
+                                      Soundbox voice, UTR receipt, refunds
 ```
 
-### Payment execution priority (evaluated on every `POST /orders/:id/pay` request)
-
-1. **Order row lock (highest).** `SELECT * FROM orders WHERE order_id = $1 FOR UPDATE` serializes simultaneous taps on the same order inside an ACID transaction.
-2. **Terminal state guard.** If the order is already `PAID` or `REFUNDED`, the server immediately returns the existing `payment_id` (`deduplicated: true`) without touching the processor.
-3. **Active attempt reuse & reconciliation.** If an `INITIATED` or `UNKNOWN` payment exists, the server checks `GET /pay/:paymentId` on the PSP first, then retries `POST /pay` with the **same `payment_id`** only if still unsettled.
-4. **Clean failure recovery.** Only when a previous attempt has explicitly `FAILED` (e.g., bank decline) does the engine generate a fresh `payment_id` for a new attempt.
+> **Note on the processor.** `src/mockPsp.js` is a **simulated** payment service provider, not NPCI or a real bank. It injects a 30% rate of late replies (3,000 ms against a 1,000 ms client timeout) and a 5% decline rate. It treats `payment_id` as an idempotent merchant reference, which many real processors support but which varies between providers. Amounts are stored as integer paise.
 
 ---
 
-## Key features
+## Benchmarks (100 simulated stall orders, seed 42)
 
-- **Row-level locking + partial unique index.** `uniq_active_payment_per_order` enforces at the database layer that an order can have at most one `INITIATED`, `UNKNOWN`, or `SUCCESS` row in `payments`, while permitting subsequent retries after a `FAILED` decline.
-- **PSP ground-truth reconciliation.** Eliminates blind retries on `UNKNOWN` timeouts by querying `GET /pay/:paymentId` before re-submitting `POST /pay`.
-- **Append-only idempotent refunds.** `POST /payments/:paymentId/refund` inserts into a `refunds` table with a `UNIQUE(payment_id)` constraint so duplicate refund clicks never disburse funds twice.
-- **Live UPI Soundbox & customer UTR receipt.** Announces confirmed payments via browser Web Speech Synthesis (`"Received ₹X on UPI"`) and issues a single deduplicated receipt reference.
-- **Deterministic benchmark harness.** Seeded PRNG (`mulberry32`) replays 100 identical stall orders across both `naiveServer.js` and `safeServer.js` for apples-to-apples verification.
+Both servers run the same seeded order schedule, processor behaviour and customer retry policy (up to 3 taps per order). The processor's own ledger (`/ledger/summary`) is the ground truth for charges.
 
-> **Note on the processor.** The upstream UPI Payment Service Provider (`src/mockPsp.js`) is **simulated**: it injects a 30% delayed-response rate (3,000 ms latency against a 1,000 ms client timeout) and a 5% decline rate to stress-test client retry behavior under realistic cellular packet loss.
-
----
-
-## Benchmarks (100 simulated stall orders, 30% slow-drop rate, 1 s timeout)
-
-Both servers run against the exact same seeded order schedule (`seed = 42`), processor latency distribution, and client retry policy (`results/baseline.json` vs. `results/safe.json`).
-
-| Metric | Phase 1 (`naiveServer.js`) | Phase 2 (`safeServer.js`) | Change vs. baseline |
+| Metric | Naive (`naiveServer.js`) | Safe (`safeServer.js`) | Change |
 | :--- | :---: | :---: | :---: |
-| **Customer taps** | 148 | 142 | -6 retries |
-| **Orders charged** | 100 | 100 | 100% completion |
-| **Orders charged > 1x** | **34** | **0** | **-100%** |
-| **Extra duplicate charges** | **41** | **0** | **-41 charges** |
-| **Double-charge rate** | **34.0%** | **0.0%** | **-34.0 percentage points** |
+| Customer taps | 148 | 142 | -6 |
+| Orders charged | 100 | 100 | all orders completed |
+| Orders charged more than once | **34** | **0** | -100% |
+| Extra duplicate charges | **41** | **0** | -41 |
+| Double-charge rate | **34.0%** | **0.0%** | -34.0 points |
+
+Results are written to `results/baseline.json` and `results/safe.json`.
+
+### Robustness (fill with your own runs, or delete this table)
+
+| Scenario | Naive: orders charged twice | Safe: orders charged twice |
+| :--- | :---: | :---: |
+| Drop-response rate 10% | TBD | TBD |
+| Drop-response rate 50% | TBD | TBD |
+| Seeds 1 to 10, mean (min to max) | TBD | TBD |
+| 10 parallel taps on one order, 20 rounds (`npm run concurrency`) | n/a | TBD |
 
 ---
 
 ## Quickstart
 
-### Prerequisites
-
-- Node.js 20 or newer
-- Docker & Docker Compose (for PostgreSQL 16)
-
-### Install & initialize database
+Requirements: Node.js 20 or newer, Docker and Docker Compose.
 
 ```bash
-git clone https://github.com
+git clone https://github.com/bvineethnayak007/UPI-idempotent-payment-engine.git
 cd UPI-idempotent-payment-engine
-docker compose up -d
 npm install
+docker compose up -d
 npm run db:init
 ```
 
-### Run the live POS demo
-
-Open two terminals:
+Run the live demo in two terminals:
 
 ```bash
-# Terminal 1: Start the simulated UPI processor (:4000)
-npm run psp
-
-# Terminal 2: Start the idempotent checkout server & UI (:3000)
-npm run safe
+npm run psp     # simulated processor on :4000
+npm run safe    # checkout server and dashboard on :3000
 ```
 
-Then open **http://localhost:3000** in your browser to create an order, fire 3x concurrent double-taps, hear the live Soundbox alert, and test idempotent refunds.
+Open http://localhost:3000 to create an order, fire three simultaneous taps, hear the Soundbox alert and try refunds.
 
-### Reproduce the benchmark
+### Reproduce the benchmarks
 
 ```bash
-# Terminal 3 (with npm run psp and npm run safe running):
-npm run verify                   # runs 100-order suite -> writes results/safe.json (0% double charges)
-```
+# with npm run psp and npm run safe running
+npm run verify         # 100 orders on the safe server -> results/safe.json
 
-*(To reproduce the Phase 1 bug, stop `npm run safe`, start `npm run naive`, and run `npm run baseline` -> writes `results/baseline.json`.)*
+# to reproduce the bug: stop the safe server, then
+npm run naive
+npm run baseline       # -> results/baseline.json
+
+# parallel-tap stress test against the safe server
+npm run concurrency    # 10 simultaneous taps x 20 orders; exits with an error if any order is double-charged
+```
 
 ---
 
@@ -122,38 +131,39 @@ npm run verify                   # runs 100-order suite -> writes results/safe.j
 
 | File | Purpose |
 | :--- | :--- |
-| `sql/001_init.sql` | Base `orders` and `payments` schema |
-| `sql/002_phase2.sql` | Partial unique index (`uniq_active_payment_per_order`) preventing duplicate active attempts |
-| `sql/003_refunds.sql` | Append-only `refunds` ledger with `UNIQUE(payment_id)` constraint |
-| `src/naiveServer.js` | Phase 1 baseline checkout server (generates a new `payment_id` per tap; 34% double-charge rate) |
-| `src/safeServer.js` | Phase 2 idempotent checkout server with row locking, reconciliation, and safe refunds |
-| `src/mockPsp.js` | Simulated UPI processor with latency drops, declines, and `/ledger/summary` ground truth |
-| `scripts/baseline.js`, `scripts/verify.js` | Seeded 100-order benchmark runners outputting `results/baseline.json` and `results/safe.json` |
-| `public/index.html` | Interactive Stall POS UI with 3x double-tap simulator, Soundbox TTS, and live DB audit trail |
-| `docs/demo.png` | Live POS checkout UI screenshot demonstrating concurrent double-taps, Soundbox & refunds |
+| `sql/001_init.sql` | `orders` and `payments` tables |
+| `sql/002_phase2.sql` | Partial unique index `uniq_active_payment_per_order` |
+| `sql/003_refunds.sql` | Append-only `refunds` table with `UNIQUE(payment_id)` |
+| `src/naiveServer.js` | Baseline checkout: new `payment_id` on every tap |
+| `src/safeServer.js` | Idempotent checkout: row lock, reconciliation, refunds |
+| `src/mockPsp.js` | Simulated processor with late replies, declines and ground-truth ledger |
+| `scripts/baseline.js`, `scripts/verify.js` | Seeded 100-order benchmarks |
+| `scripts/concurrency.js` | Parallel-tap stress test |
+| `public/index.html` | POS dashboard: triple-tap simulator, Soundbox voice, receipts, audit trail |
 
 ---
 
 ## Design decisions
 
-- **Database partial unique index over application-only checks.** In-memory locks fail across multiple server instances and race under concurrent HTTP requests. Enforcing `WHERE status IN ('INITIATED', 'UNKNOWN', 'SUCCESS')` inside PostgreSQL guarantees correctness even under simultaneous taps.
-- **Reconciliation (`GET /pay/:id`) before blind retries.** Querying processor state on `UNKNOWN` attempts avoids unnecessary load on the PSP when a slow response has already settled, while still falling back to an idempotent `POST /pay` if the status check itself times out.
-- **Append-only `refunds` table instead of mutating `payments`.** Financial ledgers never delete or overwrite settled transactions. Recording refunds in a separate table linked by a unique `payment_id` preserves a complete audit trail and makes refund retries idempotent.
-- **Zero-framework frontend served same-origin.** Serving `public/index.html` directly from Express eliminates CORS configuration and keeps the demo self-contained with zero frontend build step.
+- **Database constraint, not just application checks.** In-memory locks fail across server instances and under races. The partial index makes a second active payment impossible, whatever the application does.
+- **Reconcile before retrying.** Asking the processor first avoids sending a second request when the first already settled, and falls back to the same `payment_id` if the lookup also fails.
+- **Refunds in their own table.** Financial records are appended, not overwritten. A unique `payment_id` makes refund retries safe and keeps a complete audit trail.
+- **Same-origin frontend with no build step.** Express serves `public/index.html`, so there is no CORS setup and the demo runs with one command.
 
 ---
 
 ## Limitations and future work
 
-- **Webhook ingestion (`POST /webhooks/psp`).** Currently, `UNKNOWN` payments reconcile lazily on the next customer tap or via `GET /pay/:id`. Adding an HMAC-verified webhook endpoint plus a background sweeper job would resolve stuck `UNKNOWN` payments even if the customer closes the app.
-- **Multi-merchant tenancy & auth.** Extending `orders` with `merchant_id` and API key / JWT authentication would allow multiple stall owners to run isolated POS terminals on the same deployment.
-- **Outbox pattern for notifications.** Persisting Soundbox and SMS receipt events to a transactional `notifications` outbox table would guarantee at-least-once delivery even if the browser disconnects mid-checkout.
+- The processor is simulated. Real UPI flows differ: payments are authorized in the customer's app, and idempotency support depends on the provider. Integrating a provider's sandbox is the next step.
+- The order lifecycle is a handful of statuses, not yet a strict state machine with a transition table and tests for illegal transitions.
+- `UNKNOWN` payments are reconciled lazily (next tap or lookup). An HMAC-verified webhook plus a background sweeper would resolve them even if the customer closes the app.
+- Refunds are recorded locally. Full production behaviour would also call the processor's refund API with its own idempotency key and handle partial refunds.
+- Notifications (voice, receipt) are not yet in a transactional outbox, so they are not guaranteed after a browser disconnect.
+- No authentication or multi-merchant isolation. Add `merchant_id` and API keys or JWT.
+- Add automated tests (Jest or node:test with a test database) so the guarantees run in CI.
 
 ---
 
 ## License
 
 Released under the MIT License.
-EOF
-
-git add docs/demo.png README.md && git commit -m "Add live POS UI screenshot to README" && git push
