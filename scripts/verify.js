@@ -26,7 +26,7 @@ for (let i = 0; i < N; i++) {
   // The naive customer behaviour: if it says pending or failed, tap "Pay" again.
   for (let attempt = 0; attempt < MAX_TAPS; attempt++) {
     taps += 1;
-    const { body } = await post(`${APP}/orders/${order.order_id}/pay-naive`);
+    const { body } = await post(`${APP}/orders/${order.order_id}/pay`);
     if (body.status === 'SUCCESS') break;
     if (body.status === 'PENDING') sawPending += 1;
   }

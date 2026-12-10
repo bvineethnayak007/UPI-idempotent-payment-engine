@@ -57,8 +57,8 @@
     <div class="card">
       <h2>2. Live Notifications & Benchmark</h2>
       <div class="metrics">
-        <div class="metric"><div class="val" style="color:#f87171;">34%</div><div class="lbl">Naive Double-Charge</div></div>
-        <div class="metric"><div class="val" style="color:#4ade80;">0%</div><div class="lbl">Safe Double-Charge</div></div>
+        <div class="metric"><div class="val" style="color:#f87171;">34%</div><div class="lbl">Naive Double-Charge<br>(100-order benchmark)</div></div>
+        <div class="metric"><div class="val" style="color:#4ade80;">0%</div><div class="lbl">Safe Double-Charge<br>(100-order benchmark)</div></div>
         <div class="metric"><div class="val" id="pspTotal">0</div><div class="lbl">PSP Orders Charged</div></div>
       </div>
 
@@ -103,9 +103,17 @@
       const res = await fetch('/orders', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ amount_paise: currentRupees * 100 })
+        body: JSON.stringify({ amount_paise: Math.round(currentRupees * 100) })
       });
       const order = await res.json();
+      if (!res.ok || !order.order_id) {
+        currentOrderId = null;
+        document.getElementById('payBtn').disabled = true;
+        document.getElementById('spamBtn').disabled = true;
+        document.getElementById('refundBtn').disabled = true;
+        document.getElementById('orderInfo').textContent = `Could not create order: ${order.error || res.status}`;
+        return;
+      }
       currentOrderId = order.order_id;
       document.getElementById('orderInfo').innerHTML =
         `Order ID: <code>${order.order_id}</code><br>Amount: <b>₹${currentRupees}</b> (${order.amount_paise} paise)`;
@@ -122,7 +130,7 @@
         const res = await fetch(`/orders/${currentOrderId}/pay`, { method: 'POST' });
         const data = await res.json();
       const ms = Date.now() - start;
-      if (data.status === 'SUCCESS' && data.payment_id) {
+      if (data.status === 'SUCCESS' && data.payment_id && data.order_status !== 'REFUNDED') {
         lastSuccessPaymentId = data.payment_id;
         document.getElementById('refundBtn').disabled = false;
         if (announcedPaymentId !== data.payment_id) {
@@ -138,7 +146,10 @@
           rc.innerHTML = `<b>📱 Customer SMS Receipt:</b> Paid ₹${currentRupees} to Market Stall. UTR/Ref: <code>${data.payment_id}</code>`;
         }
       }
-        return `${label} -> HTTP ${res.status} (${data.status || data.error}) in ${ms}ms [id: ${data.payment_id?.slice(0,8) || 'none'}...]`;
+        const note = data.status === 'PENDING'
+          ? ' - processor is slow; tap again, you will not be charged twice'
+          : data.order_status === 'REFUNDED' ? ' - this order was already refunded' : '';
+        return `${label} -> HTTP ${res.status} (${data.status || data.error}) in ${ms}ms [id: ${data.payment_id?.slice(0,8) || 'none'}...]${note}`;
       } catch (err) {
         return `${label} -> Network/Server error: ${err.message}`;
       }
@@ -168,6 +179,10 @@
       const data = await res.json();
       const rf = document.getElementById('refundAlert');
       rf.style.display = 'block';
+      if (!res.ok) {
+        rf.innerHTML = `<b>Refund failed:</b> ${data.error || res.status}`;
+        return;
+      }
       rf.innerHTML = `<b>↩️ Customer & Merchant Refund Alert:</b> Refunded ₹${currentRupees} (${data.deduplicated ? 'Idempotent Replay' : 'Issued'}). Refund ID: <code>${data.refund_id}</code>`;
       refreshState();
     }

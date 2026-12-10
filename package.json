@@ -10,6 +10,8 @@
     "naive": "node src/naiveServer.js",
     "baseline": "node scripts/baseline.js",
     "safe": "node src/safeServer.js",
+    "concurrency": "node scripts/concurrency.js",
+    "edge": "node scripts/edge-cases.js src/safeServer.js",
     "verify": "node scripts/verify.js"
   },
   "dependencies": {
