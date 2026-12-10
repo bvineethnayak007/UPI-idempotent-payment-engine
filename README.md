@@ -16,17 +16,19 @@ In this project's simulation, with 30% of replies arriving after the client time
 
 ## How the fix works
 
-1. **Serialize taps per order.** Each pay request runs in a transaction that starts with `SELECT ... FOR UPDATE` on the order row, so simultaneous taps on one order are processed one at a time.
+1. **Decide the payment ID under a lock.** Each pay request opens a short transaction that locks the order row (`SELECT ... FOR UPDATE`), then either reuses the order's active payment or inserts a new one, and commits. Simultaneous taps queue up for this step, so they cannot each invent their own `payment_id`. The lock is released before the processor is called, so no database connection waits on the network.
 2. **One active payment per order, enforced by the database.** The partial unique index `uniq_active_payment_per_order` allows at most one payment row in `INITIATED`, `UNKNOWN` or `SUCCESS` per order. Even a bug in application code cannot create a second active payment. A new `payment_id` is only created after an attempt has explicitly `FAILED`.
-3. **Reuse the same `payment_id`.** A retry sends the same ID, and the processor returns the existing payment instead of charging again.
+3. **Reuse the same `payment_id`.** Every tap on an order sends the same ID to the processor, which returns the existing payment instead of charging again. This is what makes the processor call safe to repeat or run concurrently.
 4. **Ask before retrying.** For a payment in `UNKNOWN` state, the server first calls `GET /pay/:paymentId` on the processor. If it already settled, the server records the result and does not send another charge.
 5. **Append-only refunds.** `POST /payments/:paymentId/refund` inserts into a `refunds` table with `UNIQUE(payment_id)`, so a double-click on Refund cannot pay out twice.
+6. **Guarded status changes.** Every update to a payment only applies if the row is still in an expected state (for example `UNKNOWN` is only written over `INITIATED`). A request that finishes late can no longer overwrite a newer `SUCCESS`. Marking a payment `SUCCESS` and the order `PAID` happens in one transaction.
+7. **Only explicit answers count.** A payment is marked `SUCCESS` or `FAILED` only when the processor returns a well-formed reply saying so. A 5xx, bad JSON or a timeout leaves it `UNKNOWN`, which blocks a second attempt until it is reconciled.
 
 ### Decision order for every `POST /orders/:id/pay`
 
 | Step | Check | Result |
 | :--- | :--- | :--- |
-| 1 | Lock the order row (`FOR UPDATE`) | Concurrent taps wait their turn |
+| 1 | Lock the order row (`FOR UPDATE`) | Concurrent taps take turns choosing the `payment_id`; the lock is released before the processor call |
 | 2 | Order already `PAID` or `REFUNDED` | Return the existing `payment_id` with `deduplicated: true`; the processor is not called |
 | 3 | An `INITIATED` or `UNKNOWN` payment exists | Check `GET /pay/:paymentId`; resend `POST /pay` with the same `payment_id` only if the processor has no result |
 | 4 | Previous attempt `FAILED` (for example a bank decline) | Create a new `payment_id` and a new attempt |
@@ -67,7 +69,7 @@ In this project's simulation, with 30% of replies arriving after the client time
 
 ## Benchmarks (100 simulated stall orders, seed 42)
 
-Both servers run the same seeded order schedule, processor behaviour and customer retry policy (up to 3 taps per order). The processor's own ledger (`/ledger/summary`) is the ground truth for charges.
+Both servers run with the same seed, fault rates and customer retry policy (up to 3 taps per order). The processor draws one random outcome per new payment, so the same seed does not land on exactly the same orders in both runs. The processor's own ledger (`/ledger/summary`) is the ground truth for charges.
 
 | Metric | Naive (`naiveServer.js`) | Safe (`safeServer.js`) | Change |
 | :--- | :---: | :---: | :---: |
@@ -86,7 +88,23 @@ Results are written to `results/baseline.json` and `results/safe.json`.
 | Drop-response rate 10% | TBD | TBD |
 | Drop-response rate 50% | TBD | TBD |
 | Seeds 1 to 10, mean (min to max) | TBD | TBD |
-| 10 parallel taps on one order, 20 rounds (`npm run concurrency`) | n/a | TBD |
+| 10 simultaneous taps on each of 20 orders (200 requests, `npm run concurrency`) | n/a | 0 of 20 |
+
+---
+
+## Tests
+
+`scripts/edge-cases.js` starts a fake processor and the server under test, then checks cases a happy-path benchmark never hits:
+
+| Test | What it proves |
+| :--- | :--- |
+| T1 late timeout does not overwrite `SUCCESS` | Guarded status changes; the payment row and the order agree |
+| T1b a paid order can be refunded | Payment status is correct after a timeout race |
+| T2 processor 5xx does not create a second payment | An error reply is `UNKNOWN`, not `FAILED` |
+| T3 timeout, reconcile, then 5 parallel refunds | One charge at the processor; exactly one refund row |
+| T4 invalid order id does not crash the server | Errors become HTTP responses, not process exits |
+
+These tests found four real bugs in the first version of `safeServer.js` that the 100-order benchmark did not show. Each is fixed and the suite passes.
 
 ---
 
@@ -123,6 +141,9 @@ npm run baseline       # -> results/baseline.json
 
 # parallel-tap stress test against the safe server
 npm run concurrency    # 10 simultaneous taps x 20 orders; exits with an error if any order is double-charged
+
+# edge cases (starts its own fake processor and server; needs the database only)
+npm run edge           # runs scripts/edge-cases.js against src/safeServer.js
 ```
 
 ---
@@ -139,6 +160,7 @@ npm run concurrency    # 10 simultaneous taps x 20 orders; exits with an error i
 | `src/mockPsp.js` | Simulated processor with late replies, declines and ground-truth ledger |
 | `scripts/baseline.js`, `scripts/verify.js` | Seeded 100-order benchmarks |
 | `scripts/concurrency.js` | Parallel-tap stress test |
+| `scripts/edge-cases.js` | Edge-case tests: late timeout, processor 5xx, reconcile then refund, bad input |
 | `public/index.html` | POS dashboard: triple-tap simulator, Soundbox voice, receipts, audit trail |
 
 ---
